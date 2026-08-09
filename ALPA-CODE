@@ -1,0 +1,502 @@
+import { MongoClient } from 'mongodb'
+import { v4 as uuidv4 } from 'uuid'
+import { NextResponse } from 'next/server'
+import crypto from 'crypto'
+import { LOGO_DATA_URI } from '@/lib/logo'
+
+// ---------------- MongoDB connection ----------------
+// Use a cached connection promise so concurrent cold-start requests all await
+// the SAME connect() call. Previously `client` was assigned before connect()
+// resolved, so parallel requests received an undefined `db` and crashed with
+// "Cannot read properties of undefined (reading 'collection')".
+let clientPromise = null
+let seedPromise = null
+
+async function connectToMongo() {
+  if (!clientPromise) {
+    const client = new MongoClient(process.env.MONGO_URL)
+    clientPromise = client.connect().catch((err) => {
+      clientPromise = null // allow retry on next request if connect failed
+      throw err
+    })
+  }
+  const client = await clientPromise
+  const db = client.db(process.env.DB_NAME || 'printshop')
+  // Seed exactly once per process (idempotent guard against concurrent seeds).
+  if (!seedPromise) {
+    seedPromise = seedDatabase(db)
+      .then(() => migrateSettings(db))
+      .catch((err) => {
+        seedPromise = null
+        throw err
+      })
+  }
+  await seedPromise
+  return db
+}
+
+// One-time data migrations for already-seeded databases (e.g. production Atlas).
+async function migrateSettings(db) {
+  const s = await db.collection('settings').findOne({ id: 'site' })
+  if (!s) return
+  const patch = {}
+  // Embed the logo as a data URI if it still points at the static /public path
+  // (which is not served in Next.js standalone production builds).
+  if (!s.logo || s.logo.startsWith('/')) patch.logo = LOGO_DATA_URI
+  if (!s.favicon || s.favicon.startsWith('/')) patch.favicon = LOGO_DATA_URI
+  // Update the map to the real business location if still the old Jakarta default.
+  if (!s.mapEmbed || s.mapEmbed.includes('Jakarta')) patch.mapEmbed = MAP_EMBED
+  // Swap the placeholder hero images for the brand photos if still the old pexels set.
+  if (Array.isArray(s.heroImages) && s.heroImages.some((u) => typeof u === 'string' && u.includes('pexels.com'))) {
+    patch.heroImages = HERO
+  }
+  if (Object.keys(patch).length) {
+    await db.collection('settings').updateOne({ id: 'site' }, { $set: patch })
+  }
+}
+
+// ---------------- Helpers ----------------
+function handleCORS(response) {
+  response.headers.set('Access-Control-Allow-Origin', process.env.CORS_ORIGINS || '*')
+  response.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
+  response.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+  response.headers.set('Access-Control-Allow-Credentials', 'true')
+  return response
+}
+
+function json(data, status = 200) {
+  return handleCORS(NextResponse.json(data, { status }))
+}
+
+function hashPassword(pw) {
+  return crypto.createHash('sha256').update(String(pw)).digest('hex')
+}
+
+function slugify(str) {
+  return String(str)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '')
+}
+
+async function getSession(request, db) {
+  const auth = request.headers.get('authorization') || ''
+  const token = auth.replace('Bearer ', '').trim()
+  if (!token) return null
+  const session = await db.collection('sessions').findOne({ token })
+  return session || null
+}
+
+function strip(doc) {
+  if (!doc) return doc
+  const { _id, ...rest } = doc
+  return rest
+}
+
+// ---------------- Image assets ----------------
+const IMG = {
+  sticker1: 'https://images.pexels.com/photos/8058551/pexels-photo-8058551.jpeg',
+  sticker2: 'https://images.pexels.com/photos/9594093/pexels-photo-9594093.jpeg',
+  tags: 'https://images.pexels.com/photos/1111315/pexels-photo-1111315.jpeg',
+  boxOrange: 'https://images.pexels.com/photos/17260157/pexels-photo-17260157.jpeg',
+  boxWhite: 'https://images.pexels.com/photos/33169390/pexels-photo-33169390.jpeg',
+  carton: 'https://images.pexels.com/photos/4464887/pexels-photo-4464887.jpeg',
+  cards1: 'https://images.pexels.com/photos/5706015/pexels-photo-5706015.jpeg',
+  cards2: 'https://images.pexels.com/photos/5706020/pexels-photo-5706020.jpeg',
+  press1: 'https://images.pexels.com/photos/6620972/pexels-photo-6620972.jpeg',
+  pressU: 'https://images.unsplash.com/photo-1503694978374-8a2fa686963a',
+  shop: 'https://images.pexels.com/photos/37394506/pexels-photo-37394506.jpeg',
+  craft: 'https://images.pexels.com/photos/6620983/pexels-photo-6620983.jpeg',
+  brochure1: 'https://images.unsplash.com/photo-1591351659190-6258bbec984d',
+  brochure2: 'https://images.pexels.com/photos/2250136/pexels-photo-2250136.jpeg',
+  brochure3: 'https://images.pexels.com/photos/29452731/pexels-photo-29452731.jpeg',
+  bag: 'https://images.unsplash.com/photo-1544816155-12df9643f363',
+}
+
+// User-provided hero showcase images (external CDN — served in prod too).
+const HERO = [
+  'https://customer-assets-agu9un31.emergentagent.net/job_sticker-shop-build-1/artifacts/itiku36q_USE%20IT.jpeg',
+  'https://customer-assets-agu9un31.emergentagent.net/job_sticker-shop-build-1/artifacts/t8eutjdl_USE%202.jpeg',
+  'https://customer-assets-agu9un31.emergentagent.net/job_sticker-shop-build-1/artifacts/54qtphpj_USE%203.jpeg',
+  'https://customer-assets-agu9un31.emergentagent.net/job_sticker-shop-build-1/artifacts/xtysiiau_USE%204.jpeg',
+]
+const MAP_EMBED = 'https://maps.google.com/maps?q=-7.974563,112.6525934&z=17&output=embed'
+
+function avatar(name) {
+  return `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=FF7A00&color=fff&size=128&bold=true`
+}
+
+// ---------------- Seed data ----------------
+const now = () => new Date().toISOString()
+
+function defaultSpecs(overrides = {}) {
+  return {
+    sizes: ['A6', 'A5', 'A4', 'Custom Size'],
+    materials: ['Glossy Paper', 'Matte Paper', 'Vinyl', 'Art Carton'],
+    finishings: ['Glossy Laminate', 'Matte Laminate', 'Doff', 'None'],
+    shapes: ['Rectangle', 'Rounded', 'Die-cut / Custom'],
+    designRequirements: 'Provide a high-resolution design (300 DPI) with CMYK color mode and a 3mm bleed area.',
+    fileFormats: 'PDF, AI, PSD, CDR, or high-resolution PNG/JPG.',
+    notes: 'Final price depends on dimensions, materials, finishing, design complexity, and quantity. Free design assistance available on request.',
+    pricingTable: [
+      { qty: 'Small batch', price: 'Starting price' },
+      { qty: 'Medium batch', price: 'Volume discount' },
+      { qty: 'Large batch', price: 'Best unit price' },
+    ],
+    ...overrides,
+  }
+}
+
+const SEED_PRODUCTS = [
+  { name: 'Custom Label Stickers', category: 'Stickers', price: 'Starting from IDR 15,000', priceValue: 15000, unit: 'per sheet', minOrder: '1 sheet', productionTime: '1–2 business days', description: 'Custom printed labels for food, beverage, cosmetic, household, and retail product packaging.', image: IMG.sticker1, gallery: [IMG.sticker1, IMG.tags, IMG.sticker2], badge: 'Best Seller', featured: true, popularity: 98, materialSummary: 'Vinyl, chromo, transparent' },
+  { name: 'Waterproof Vinyl Stickers', category: 'Stickers', price: 'Starting from IDR 20,000', priceValue: 20000, unit: 'per sheet', minOrder: '1 sheet', productionTime: '1–2 business days', description: 'Durable waterproof vinyl stickers with sharp colors and precise contour cutting.', image: IMG.sticker2, gallery: [IMG.sticker2, IMG.sticker1], badge: 'Popular', featured: true, popularity: 92, materialSummary: 'Waterproof vinyl, glossy/doff' },
+  { name: 'Professional Business Cards', category: 'Business Stationery', price: 'Starting from IDR 35,000', priceValue: 35000, unit: 'per 100 pcs', minOrder: '100 pieces', productionTime: '2–3 business days', description: 'Professional business cards with glossy, matte, laminated, and premium paper options.', image: IMG.cards1, gallery: [IMG.cards1, IMG.cards2], badge: '', featured: true, popularity: 88, materialSummary: 'Art carton 260–310gsm' },
+  { name: 'Promotional Banners', category: 'Promotional Materials', price: 'Starting from IDR 25,000 per meter', priceValue: 25000, unit: 'per meter', minOrder: '1 piece', productionTime: '1–2 business days', description: 'High-resolution indoor and outdoor banners for promotions, stores, exhibitions, and events.', image: IMG.brochure3, gallery: [IMG.brochure3, IMG.shop], badge: 'Fast', featured: true, popularity: 85, materialSummary: 'Flexi, albatros, luster' },
+  { name: 'Custom Product Labels', category: 'Labels', price: 'Starting from IDR 20,000', priceValue: 20000, unit: 'per sheet', minOrder: '1 sheet', productionTime: '1–2 business days', description: 'Custom labels designed to improve product presentation and strengthen brand identity.', image: IMG.tags, gallery: [IMG.tags, IMG.sticker1], badge: '', featured: false, popularity: 80, materialSummary: 'Chromo, vinyl, kraft' },
+  { name: 'Custom Invitations', category: 'Invitations', price: 'Starting from IDR 1,500 per piece', priceValue: 1500, unit: 'per piece', minOrder: '50 pieces', productionTime: '3–5 business days', description: 'Custom invitations for weddings, birthdays, religious events, celebrations, and corporate occasions.', image: IMG.brochure2, gallery: [IMG.brochure2, IMG.brochure1], badge: '', featured: false, popularity: 76, materialSummary: 'Premium art paper, jasmine' },
+  { name: 'Brochures and Flyers', category: 'Promotional Materials', price: 'Starting from IDR 150,000', priceValue: 150000, unit: 'per 100 pcs', minOrder: '100 pieces', productionTime: '2–4 business days', description: 'High-quality brochures and flyers available in multiple sizes, paper types, and finishing options.', image: IMG.brochure1, gallery: [IMG.brochure1, IMG.brochure2, IMG.brochure3], badge: '', featured: false, popularity: 72, materialSummary: 'Art paper 120–150gsm' },
+  { name: 'Custom Paper Bags', category: 'Packaging', price: 'Starting from IDR 3,500 per piece', priceValue: 3500, unit: 'per piece', minOrder: '50 pieces', productionTime: '5–7 business days', description: 'Custom branded paper bags for retail stores, food businesses, events, and product packaging.', image: IMG.bag, gallery: [IMG.bag, IMG.boxWhite], badge: 'New', featured: true, popularity: 70, materialSummary: 'Kraft, art carton, ivory' },
+  { name: 'Food Packaging Labels', category: 'Labels', price: 'Starting from IDR 18,000', priceValue: 18000, unit: 'per sheet', minOrder: '1 sheet', productionTime: '1–2 business days', description: 'Professional labels for frozen food, snacks, beverages, catering, and home-based food businesses.', image: IMG.boxWhite, gallery: [IMG.boxWhite, IMG.tags], badge: '', featured: false, popularity: 68, materialSummary: 'Food-safe chromo, vinyl' },
+  { name: 'Custom Product Packaging', category: 'Packaging', price: 'Contact for quotation', priceValue: 0, unit: 'per project', minOrder: 'Depends on specification', productionTime: '5–14 business days', description: 'Custom packaging solutions based on product size, material, finishing, and order quantity.', image: IMG.boxOrange, gallery: [IMG.boxOrange, IMG.carton, IMG.boxWhite], badge: 'Custom', featured: false, popularity: 65, materialSummary: 'Duplex, art carton, corrugated' },
+]
+
+const SEED_CATEGORIES = [
+  { name: 'Custom Stickers', description: 'Die-cut stickers for any product', image: IMG.sticker1, count: 12 },
+  { name: 'Vinyl Stickers', description: 'Waterproof and durable vinyl', image: IMG.sticker2, count: 9 },
+  { name: 'Product Labels', description: 'Labels that elevate your brand', image: IMG.tags, count: 14 },
+  { name: 'Business Cards', description: 'Premium professional cards', image: IMG.cards1, count: 7 },
+  { name: 'Banners and Signage', description: 'Indoor & outdoor banners', image: IMG.shop, count: 6 },
+  { name: 'Invitations', description: 'Weddings & special events', image: IMG.brochure2, count: 8 },
+  { name: 'Brochures and Flyers', description: 'Promote your business', image: IMG.brochure1, count: 10 },
+  { name: 'Receipts and Invoice Books', description: 'Custom business stationery', image: IMG.cards2, count: 5 },
+  { name: 'Custom Paper Bags', description: 'Branded retail packaging', image: IMG.bag, count: 6 },
+  { name: 'Product Packaging', description: 'Boxes built for your product', image: IMG.boxOrange, count: 11 },
+  { name: 'Merchandise', description: 'Custom promotional goods', image: IMG.brochure3, count: 9 },
+  { name: 'Other Custom Products', description: 'Tell us what you need', image: IMG.carton, count: 4 },
+]
+
+const SEED_GALLERY = [
+  { caption: 'Glossy die-cut brand stickers', category: 'Stickers', image: IMG.sticker1 },
+  { caption: 'Home-made food product labels', category: 'Food Labels', image: IMG.tags },
+  { caption: 'Beverage bottle label set', category: 'Beverage Labels', image: IMG.sticker2 },
+  { caption: 'Retail product packaging boxes', category: 'Packaging', image: IMG.boxOrange },
+  { caption: 'Premium matte business cards', category: 'Business Cards', image: IMG.cards1 },
+  { caption: 'Event promotional banner', category: 'Banners', image: IMG.shop },
+  { caption: 'Elegant wedding invitations', category: 'Invitations', image: IMG.brochure2 },
+  { caption: 'Branded kraft paper bags', category: 'Merchandise', image: IMG.bag },
+  { caption: 'Corporate brochure printing', category: 'Packaging', image: IMG.brochure1 },
+  { caption: 'Full-color flyer batch', category: 'Banners', image: IMG.brochure3 },
+  { caption: 'Clean white product cartons', category: 'Packaging', image: IMG.boxWhite },
+  { caption: 'Stacked printed name cards', category: 'Business Cards', image: IMG.cards2 },
+]
+
+const SEED_TESTIMONIALS = [
+  { name: 'Andi Pratama', business: 'Kopi Senja Coffee', rating: 5, product: 'Product Labels', content: 'The label quality is outstanding and the colors are exactly like our brand. Our coffee bottles look premium now!', avatar: avatar('Andi Pratama') },
+  { name: 'Siti Rahmawati', business: 'Dapur Bunda Catering', rating: 5, product: 'Food Packaging Labels', content: 'Fast production and the waterproof labels survive the freezer perfectly. Highly recommended for food businesses.', avatar: avatar('Siti Rahmawati') },
+  { name: 'Budi Santoso', business: 'BS Digital Store', rating: 5, product: 'Business Cards', content: 'Professional business cards delivered on time. The finishing feels really premium in hand.', avatar: avatar('Budi Santoso') },
+  { name: 'Maya Lestari', business: 'Maya Bloom Florist', rating: 4, product: 'Custom Paper Bags', content: 'Our custom paper bags turned out beautiful. Customers keep complimenting the packaging.', avatar: avatar('Maya Lestari') },
+  { name: 'Rizky Hidayat', business: 'Event Kreatif ID', rating: 5, product: 'Promotional Banners', content: 'Sharp, vibrant banners for our exhibition booth. The team helped with the design too.', avatar: avatar('Rizky Hidayat') },
+  { name: 'Dewi Anggraini', business: 'Snack Rumahan', rating: 5, product: 'Custom Stickers', content: 'Affordable prices even for small orders. Perfect for a small home business like mine.', avatar: avatar('Dewi Anggraini') },
+]
+
+const SEED_FAQS = [
+  { question: 'Can I order a small quantity?', answer: 'Yes. Many of our sticker and label products start from just 1 sheet, so you can order small batches without a large minimum.' },
+  { question: 'Can Printshop.id help create the design?', answer: 'Absolutely. Our team offers design assistance. Just share your idea, logo, and product details and we will help prepare a print-ready design.' },
+  { question: 'How long does production take?', answer: 'Most stickers and labels are ready in 1–2 business days. Packaging and larger custom orders may take 5–14 business days.' },
+  { question: 'Do you deliver outside the city?', answer: 'Yes, we ship nationwide through trusted couriers. Delivery time and cost depend on your location.' },
+  { question: 'Which design file formats are accepted?', answer: 'We accept PDF, AI, PSD, CDR, and high-resolution PNG/JPG files. CMYK color mode with 300 DPI is recommended.' },
+  { question: 'Is design service included in the price?', answer: 'Basic design assistance is available. Complex custom designs may include a small additional fee, confirmed before production.' },
+  { question: 'How can I receive an exact quotation?', answer: 'Send us your product, size, material, finishing, and quantity via WhatsApp or the quotation form and we will reply with an exact price.' },
+  { question: 'Can I request a custom size?', answer: 'Yes. Custom sizes and shapes are available for most products, including die-cut and contour cutting.' },
+  { question: 'Are waterproof materials available?', answer: 'Yes. We offer waterproof vinyl and laminated options ideal for bottles, cosmetics, and outdoor use.' },
+  { question: 'Can I order products for resale?', answer: 'Of course. Many resellers and small businesses order from us in flexible quantities with competitive pricing.' },
+]
+
+const SEED_SETTINGS = {
+  id: 'site',
+  businessName: 'Printshop.id',
+  tagline: 'Printing Solution',
+  logo: LOGO_DATA_URI,
+  favicon: LOGO_DATA_URI,
+  whatsapp: '6289523819324',
+  email: 'printing.shop',
+  address: 'JL.Sawojajar Gg IX 87',
+  hours: 'Mon–Sat: 08.00 – 20.00 WIB',
+  instagram: 'https://instagram.com/printshop.id',
+  facebook: 'https://facebook.com/printshop.id',
+  tiktok: 'https://tiktok.com/@printshop.id',
+  mapEmbed: MAP_EMBED,
+  currency: 'IDR',
+  heroEyebrow: 'Professional Digital Printing Service',
+  heroHeadline: 'Professional Printing Solutions for Your Business',
+  heroText: 'Print custom stickers, product labels, packaging, business cards, banners, invitations, merchandise, and other promotional materials with sharp results, flexible quantities, and competitive pricing.',
+  heroImages: HERO,
+  stats: [
+    { value: '1,000+', label: 'Completed Orders' },
+    { value: '500+', label: 'Customers' },
+    { value: '50+', label: 'Product Options' },
+    { value: 'Nationwide', label: 'Shipping' },
+  ],
+  sections: {
+    categories: true, products: true, pricing: true, benefits: true,
+    howToOrder: true, portfolio: true, promo: true, testimonials: true,
+    about: true, faq: true, contact: true,
+  },
+}
+
+async function seedDatabase(db) {
+  const existing = await db.collection('settings').findOne({ id: 'site' })
+  if (existing) return
+
+  await db.collection('settings').insertOne({ ...SEED_SETTINGS, createdAt: now(), updatedAt: now() })
+
+  await db.collection('categories').insertMany(
+    SEED_CATEGORIES.map((c, i) => ({ id: uuidv4(), slug: slugify(c.name), order: i, active: true, createdAt: now(), updatedAt: now(), ...c }))
+  )
+
+  await db.collection('products').insertMany(
+    SEED_PRODUCTS.map((p, i) => ({
+      id: uuidv4(), slug: slugify(p.name), order: i, active: true,
+      specs: defaultSpecs({ materials: p.materialSummary ? p.materialSummary.split(',').map(s => s.trim()) : undefined }),
+      createdAt: now(), updatedAt: now(), ...p,
+    }))
+  )
+
+  await db.collection('gallery').insertMany(
+    SEED_GALLERY.map((g, i) => ({ id: uuidv4(), order: i, active: true, createdAt: now(), ...g }))
+  )
+
+  await db.collection('testimonials').insertMany(
+    SEED_TESTIMONIALS.map((t, i) => ({ id: uuidv4(), order: i, active: true, demo: true, createdAt: now(), ...t }))
+  )
+
+  await db.collection('faqs').insertMany(
+    SEED_FAQS.map((f, i) => ({ id: uuidv4(), order: i, active: true, createdAt: now(), ...f }))
+  )
+
+  const adminExists = await db.collection('admins').findOne({ email: 'admin@printshop.id' })
+  if (!adminExists) {
+    await db.collection('admins').insertOne({
+      id: uuidv4(), email: 'admin@printshop.id', password: hashPassword('admin123'), createdAt: now(),
+    })
+  }
+}
+
+// ---------------- Route handler ----------------
+async function handleRoute(request, { params }) {
+  const { path = [] } = await params
+  const route = `/${path.join('/')}`
+  const method = request.method
+
+  try {
+    const db = await connectToMongo()
+
+    // ---- PUBLIC ----
+    if (route === '/' && method === 'GET') return json({ message: 'Printshop.id API' })
+
+    if (route === '/settings' && method === 'GET') {
+      const s = await db.collection('settings').findOne({ id: 'site' })
+      return json(strip(s))
+    }
+
+    if (route === '/categories' && method === 'GET') {
+      const list = await db.collection('categories').find({ active: true }).sort({ order: 1 }).toArray()
+      return json(list.map(strip))
+    }
+
+    if (route === '/products' && method === 'GET') {
+      const url = new URL(request.url)
+      const category = url.searchParams.get('category')
+      const search = url.searchParams.get('search')
+      const sort = url.searchParams.get('sort')
+      const status = url.searchParams.get('status')
+      const query = { active: true }
+      if (category && category !== 'All Products') query.category = category
+      if (status === 'featured') query.featured = true
+      if (search) query.$or = [
+        { name: { $regex: search, $options: 'i' } },
+        { description: { $regex: search, $options: 'i' } },
+        { category: { $regex: search, $options: 'i' } },
+      ]
+      let sortSpec = { order: 1 }
+      if (sort === 'price_asc') sortSpec = { priceValue: 1 }
+      else if (sort === 'price_desc') sortSpec = { priceValue: -1 }
+      else if (sort === 'popular') sortSpec = { popularity: -1 }
+      const list = await db.collection('products').find(query).sort(sortSpec).toArray()
+      return json(list.map(strip))
+    }
+
+    if (route.startsWith('/products/') && method === 'GET') {
+      const slug = path[1]
+      const p = await db.collection('products').findOne({ slug })
+      if (!p) return json({ error: 'Product not found' }, 404)
+      const related = await db.collection('products')
+        .find({ category: p.category, slug: { $ne: slug }, active: true }).limit(4).toArray()
+      return json({ ...strip(p), related: related.map(strip) })
+    }
+
+    if (route === '/gallery' && method === 'GET') {
+      const list = await db.collection('gallery').find({ active: true }).sort({ order: 1 }).toArray()
+      return json(list.map(strip))
+    }
+
+    if (route === '/testimonials' && method === 'GET') {
+      const list = await db.collection('testimonials').find({ active: true }).sort({ order: 1 }).toArray()
+      return json(list.map(strip))
+    }
+
+    if (route === '/faqs' && method === 'GET') {
+      const list = await db.collection('faqs').find({ active: true }).sort({ order: 1 }).toArray()
+      return json(list.map(strip))
+    }
+
+    if (route === '/quotations' && method === 'POST') {
+      const body = await request.json()
+      if (!body.name || !body.whatsapp) return json({ error: 'Name and WhatsApp number are required' }, 400)
+      const doc = { id: uuidv4(), status: 'new', createdAt: now(), ...body }
+      await db.collection('quotations').insertOne(doc)
+      return json({ success: true, id: doc.id })
+    }
+
+    // ---- AUTH ----
+    if (route === '/admin/login' && method === 'POST') {
+      const { email, password } = await request.json()
+      const admin = await db.collection('admins').findOne({ email: (email || '').toLowerCase().trim() })
+      if (!admin || admin.password !== hashPassword(password)) {
+        return json({ error: 'Invalid email or password' }, 401)
+      }
+      const token = uuidv4() + uuidv4()
+      await db.collection('sessions').insertOne({ token, email: admin.email, createdAt: now() })
+      return json({ token, email: admin.email })
+    }
+
+    if (route === '/admin/me' && method === 'GET') {
+      const session = await getSession(request, db)
+      if (!session) return json({ error: 'Unauthorized' }, 401)
+      return json({ email: session.email })
+    }
+
+    if (route === '/admin/logout' && method === 'POST') {
+      const auth = request.headers.get('authorization') || ''
+      const token = auth.replace('Bearer ', '').trim()
+      if (token) await db.collection('sessions').deleteOne({ token })
+      return json({ success: true })
+    }
+
+    // ---- ADMIN (protected) ----
+    if (route.startsWith('/admin/')) {
+      const session = await getSession(request, db)
+      if (!session) return json({ error: 'Unauthorized' }, 401)
+
+      // stats
+      if (route === '/admin/stats' && method === 'GET') {
+        const [products, activeProducts, categories, gallery, quotations] = await Promise.all([
+          db.collection('products').countDocuments({}),
+          db.collection('products').countDocuments({ active: true }),
+          db.collection('categories').countDocuments({}),
+          db.collection('gallery').countDocuments({}),
+          db.collection('quotations').countDocuments({}),
+        ])
+        const recent = await db.collection('quotations').find({}).sort({ createdAt: -1 }).limit(5).toArray()
+        return json({ products, activeProducts, categories, gallery, quotations, recent: recent.map(strip) })
+      }
+
+      // settings
+      if (route === '/admin/settings' && method === 'PUT') {
+        const body = await request.json()
+        delete body._id
+        await db.collection('settings').updateOne({ id: 'site' }, { $set: { ...body, updatedAt: now() } })
+        const s = await db.collection('settings').findOne({ id: 'site' })
+        return json(strip(s))
+      }
+
+      // quotations
+      if (route === '/admin/quotations' && method === 'GET') {
+        const list = await db.collection('quotations').find({}).sort({ createdAt: -1 }).toArray()
+        return json(list.map(strip))
+      }
+      if (route.startsWith('/admin/quotations/') && method === 'DELETE') {
+        await db.collection('quotations').deleteOne({ id: path[2] })
+        return json({ success: true })
+      }
+
+      // Generic CRUD for collections
+      const collMap = {
+        products: 'products', categories: 'categories', gallery: 'gallery',
+        testimonials: 'testimonials', faqs: 'faqs',
+      }
+      const seg = path[1]
+      const collName = collMap[seg]
+      if (collName) {
+        // reorder: POST /admin/{coll}/reorder  { ids: [...] }
+        if (path[2] === 'reorder' && method === 'POST') {
+          const { ids } = await request.json()
+          await Promise.all(ids.map((id, i) =>
+            db.collection(collName).updateOne({ id }, { $set: { order: i, updatedAt: now() } })
+          ))
+          return json({ success: true })
+        }
+        // duplicate: POST /admin/products/{id}/duplicate
+        if (path[3] === 'duplicate' && method === 'POST') {
+          const orig = await db.collection(collName).findOne({ id: path[2] })
+          if (!orig) return json({ error: 'Not found' }, 404)
+          const copy = { ...strip(orig), id: uuidv4(), name: (orig.name || '') + ' (Copy)', createdAt: now(), updatedAt: now() }
+          if (copy.slug) copy.slug = slugify(copy.name) + '-' + copy.id.slice(0, 4)
+          const max = await db.collection(collName).find({}).sort({ order: -1 }).limit(1).toArray()
+          copy.order = (max[0]?.order ?? 0) + 1
+          await db.collection(collName).insertOne(copy)
+          return json(strip(copy))
+        }
+        // create
+        if (path.length === 2 && method === 'POST') {
+          const body = await request.json()
+          delete body._id
+          const max = await db.collection(collName).find({}).sort({ order: -1 }).limit(1).toArray()
+          const doc = {
+            id: uuidv4(), order: (max[0]?.order ?? -1) + 1, active: body.active !== false,
+            createdAt: now(), updatedAt: now(), ...body,
+          }
+          if (body.name) doc.slug = slugify(body.name) + '-' + doc.id.slice(0, 4)
+          await db.collection(collName).insertOne(doc)
+          return json(strip(doc))
+        }
+        // update / delete by id
+        if (path.length === 3) {
+          const id = path[2]
+          if (method === 'PUT') {
+            const body = await request.json()
+            delete body._id
+            delete body.id
+            await db.collection(collName).updateOne({ id }, { $set: { ...body, updatedAt: now() } })
+            const updated = await db.collection(collName).findOne({ id })
+            return json(strip(updated))
+          }
+          if (method === 'DELETE') {
+            await db.collection(collName).deleteOne({ id })
+            return json({ success: true })
+          }
+        }
+        // list all (including inactive) for admin
+        if (path.length === 2 && method === 'GET') {
+          const list = await db.collection(collName).find({}).sort({ order: 1 }).toArray()
+          return json(list.map(strip))
+        }
+      }
+
+      return json({ error: `Admin route ${route} not found` }, 404)
+    }
+
+    return json({ error: `Route ${route} not found` }, 404)
+  } catch (e) {
+    console.error('API error:', e)
+    return json({ error: e.message || 'Internal server error' }, 500)
+  }
+}
+
+export const GET = handleRoute
+export const POST = handleRoute
+export const PUT = handleRoute
+export const DELETE = handleRoute
+export async function OPTIONS() {
+  return handleCORS(new NextResponse(null, { status: 200 }))
+}
